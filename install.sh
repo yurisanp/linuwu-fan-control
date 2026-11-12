@@ -88,47 +88,26 @@ configure_dkms_signing() {
 
 # Registra o módulo linuwu_sense no DKMS para recompilar automaticamente a cada
 # atualização de kernel (substitui o "make install LLVM=1" manual). Idempotente.
+# A instalação em si fica no rebuild-module.sh (em Arch: pacote local
+# linuwu-sense-dkms-local, que substitui o linuwu-sense-dkms-git do AUR).
 setup_dkms_module() {
-    local SRC="$SCRIPT_DIR/linuwu-sense"
-    local MOD="linuwu_sense"
-
     if ! command -v dkms >/dev/null; then
         warn "dkms não instalado — o módulo NÃO recompilará sozinho em updates de kernel."
         warn "Instale com: sudo pacman -S dkms   e rode este install.sh novamente."
         return 0
     fi
-    if [[ ! -f "$SRC/dkms.conf" ]]; then
-        warn "Source vendorizado do Linuwu-Sense ausente em $SRC — pulando setup do DKMS."
+    if [[ ! -f "$SCRIPT_DIR/linuwu-sense/dkms.conf" ]]; then
+        warn "Source vendorizado do Linuwu-Sense ausente em $SCRIPT_DIR/linuwu-sense — pulando setup do DKMS."
         return 0
     fi
 
-    local VER
-    VER="$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' "$SRC/dkms.conf")"
-    [[ -n "$VER" ]] || VER="1.0"
-    local DEST="/usr/src/${MOD}-${VER}"
-
-    info "Registrando $MOD no DKMS (auto-rebuild a cada kernel)..."
-
-    # Remove registros DKMS anteriores (qualquer versão) para idempotência
-    local oldv
-    while read -r oldv; do
-        [[ -n "$oldv" ]] && dkms remove -m "$MOD" -v "$oldv" --all >/dev/null 2>&1 || true
-    done < <(dkms status -m "$MOD" 2>/dev/null | sed -nE "s#^${MOD}/([^,]+),.*#\\1#p" | sort -u)
-
-    # Copia o source vendorizado para /usr/src/<mod>-<ver>
-    rm -rf "$DEST"
-    install -d "$DEST"
-    cp -a "$SRC/." "$DEST/"
-
+    info "Registrando linuwu_sense no DKMS (auto-rebuild a cada kernel)..."
     configure_dkms_signing
 
-    dkms add -m "$MOD" -v "$VER" >/dev/null 2>&1 || true
-    if dkms install -m "$MOD" -v "$VER" --force; then
-        depmod -a
-        info "Módulo $MOD compilado e instalado via DKMS para o kernel $(uname -r)."
+    if bash "$SCRIPT_DIR/rebuild-module.sh" --no-reload; then
         info "Próximos updates de kernel recompilam o módulo automaticamente."
     else
-        warn "Falha ao compilar o módulo via DKMS. Log: /var/lib/dkms/$MOD/$VER/build/make.log"
+        warn "Falha ao instalar/compilar o módulo via DKMS (veja a saída acima)."
     fi
 }
 

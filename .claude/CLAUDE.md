@@ -37,6 +37,8 @@ org.linuwu.fancontrol.policy     ← política polkit (pkexec)
 linuwu-fan-tray.desktop          ← autostart + entrada de menu
 install.sh                       ← script de instalação (requer root)
 linuwu-sense/                    ← source vendorizado do módulo Linuwu-Sense (DKMS)
+rebuild-module.sh                ← (re)instala/compila o módulo; usado pelo install.sh
+packaging/linuwu-sense-dkms-local/PKGBUILD ← pacote local do módulo (substitui o AUR)
 README.md                        ← documentação do usuário
 CLAUDE.md                        ← este arquivo
 ```
@@ -104,6 +106,8 @@ O fator 0.7 na GPU é intencional: a GPU é menos responsável pelo excesso de T
 - **Fan=0 ao parar**: tanto via `ExecStop` no service quanto via signal handler, o daemon restaura controle automático do firmware
 - **Início cedo no boot**: o `.service` ordena após `systemd-modules-load.service` + `local-fs.target` (NÃO `multi-user.target`). Usar `multi-user.target` atrasava o controle até a tela de login, deixando as ventoinhas a 100% (modo turbo do firmware) durante todo o boot. Um `ExecStartPre` aguarda o sysfs `fan_speed` aparecer (~5s) caso o módulo carregue com atraso.
 - **DKMS para o módulo**: o `linuwu_sense` é registrado no DKMS pelo `install.sh` para recompilar automaticamente a cada update de kernel (substitui o `make install LLVM=1` manual). Source vendorizado em `linuwu-sense/` com `dkms.conf` próprio; compila com `LLVM=1` (kernel Clang). Assinatura para Secure Boot é auto-detectada (`mokutil --sb-state`) e configurada via `mok_signing_key`/`mok_certificate` no `framework.conf`.
+- **Toolchain por kernel no DKMS**: o `dkms.conf` passa `LLVM=1` só se o `.config` do kernel alvo tiver `CONFIG_CC_IS_CLANG=y`. `linux-cachyos` é Clang, mas `linux-cachyos-lts` e `linux` (Arch) são GCC — `LLVM=1` fixo fazia o build falhar nesses kernels (`exited 10` no hook do pacman). O `$(...)` é escapado (`\$`) para ser avaliado só na hora do build.
+- **Pacote local em vez do AUR `linuwu-sense-dkms-git`**: os dois geram o mesmo `updates/dkms/linuwu_sense.ko` e o último a compilar vence; o do AUR não tem o quirk DMI do PT316-51s. O `arch-sense` depende do pacote AUR, então `linuwu-sense-dkms-local` declara `provides`/`conflicts` dele. O `rebuild-module.sh` gera o pacote com `makepkg` (como `$SUDO_USER`) e instala com `pacman -U --ask=4` (aceita remover o conflitante); o hook do pacman compila para todos os kernels.
 - **Validação na instalação**: `install.sh` valida shebang (1ª linha = `#!`) + sintaxe Python antes de copiar, e faz auto-teste pós-instalação (`systemctl is-active`). Isso previne o `status=203/EXEC` que ocorria quando o binário instalado tinha uma linha em branco antes do shebang.
 - **Applet de bandeja (KDE/PyQt6)**: `linuwu-fan-tray` é um app PyQt6 (`QSystemTrayIcon`). Lê status/config **direto** dos arquivos (sem root) e escreve via **pkexec**. Mudanças privilegiadas passam por uma **fila sequencial** de `QProcess` (evita múltiplos diálogos pkexec simultâneos). Detecção de GameMode é feita por **polling** do `ClientCount` (D-Bus session bus) no mesmo timer de 2s — sem depender de wiring de sinais.
 - **Perfis sem mudar o daemon**: perfis vivem em `/etc/linuwu-fan-control.profiles.conf` como `[profile:NOME]` com chaves no formato canônico `section.key`. Aplicar = copiar valores para o `.conf` ativo (`apply_profile` no CLI) + 1 SIGHUP. O daemon ignora esse arquivo e segue lendo só o `.conf` — zero mudança no daemon. Valida TODOS os valores antes de escrever qualquer um.

@@ -11,3 +11,8 @@ __pycache__/
 modules.order
 Module.symvers
 .tmp_versions/
+
+# Artefatos do makepkg (packaging/linuwu-sense-dkms-local)
+packaging/*/src/
+packaging/*/pkg/
+packaging/*/*.pkg.tar.zst
