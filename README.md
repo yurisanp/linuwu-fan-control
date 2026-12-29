@@ -25,7 +25,9 @@ O objetivo é manter um perfil térmico silencioso e estável, com ventoinhas co
 - Kernel Linux com o módulo **Linuwu-Sense** carregado
 - Python 3.10+
 - powercap habilitado no kernel (para leitura de watts via RAPL)
-- `amdgpu` como driver da GPU (para temperatura e potência da GPU)
+- Driver da GPU `nvidia` (via `nvidia-smi`), `nouveau` ou `amdgpu` (via hwmon)
+
+O driver é verificado a cada ciclo, então pode trocar com o serviço rodando. Se a GPU está ativa e não há temperatura, a ventoinha dela não fica abaixo do valor da curva em 65°C (o aviso aparece uma vez no log) e as novas tentativas se espaçam até 60s. Com `nouveau`, GPU fria e ociosa é lida a cada `autosuspend_delay` + 2s, para poder dormir.
 
 ---
 
@@ -200,9 +202,9 @@ linuwu-sense/                 ← source vendorizado do módulo (DKMS)
 ```
 Leitura de sensores
   ├── CPU temp   (/sys/class/thermal/…/temp)
-  ├── GPU temp   (/sys/class/hwmon/…/temp*_input)
+  ├── GPU temp   (hwmon do dispositivo PCI, ou nvidia-smi)
   ├── CPU watts  (/sys/class/powercap/intel-rapl:0/energy_uj via delta)
-  └── GPU watts  (/sys/class/hwmon/…/power1_average)
+  └── GPU watts  (hwmon do dispositivo PCI, ou nvidia-smi)
         │
         ▼
 Interpolação nas curvas (cpu_temp, gpu_temp, power)

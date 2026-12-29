@@ -27,6 +27,19 @@ CONFIG_PATH  = "/etc/linuwu-fan-control.conf"
 LOG_PATH     = "/var/log/linuwu-fan-control.log"
 PID_FILE     = "/run/linuwu-fan-control.pid"
 STATUS_FILE  = "/run/linuwu-fan-control.status"
+PCI_PATH     = "/sys/bus/pci/devices"
+
+# ── GPU ────────────────────────────────────────────────────────────────────────
+GPU_VENDORS  = ("0x10de", "0x1002")  # NVIDIA tem prioridade sobre AMD
+# driver → (arquivos de temperatura, arquivos de potência) no hwmon
+HWMON_SENSORS = {
+    "nouveau": (("temp1_input",), ("power1_average", "power1_input")),
+    "amdgpu":  (("temp2_input", "temp1_input"), ("power1_average", "power1_input")),
+}
+GPU_FALLBACK_TEMP = 65.0  # °C assumidos na curva quando não há leitura
+GPU_BACKOFF_MAX   = 60.0  # s entre tentativas após falhas repetidas
+GPU_IDLE_TEMP     = 55.0  # abaixo disto (e de GPU_IDLE_WATTS) lê menos vezes
+GPU_IDLE_WATTS    = 20.0
 
 # ── Logging ────────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -58,21 +71,48 @@ def find_cpu_temp_path():
     return zones[0] if zones else None
 
 
-def find_hwmon_path(name, *candidates):
-    """Retorna o path de um arquivo hwmon dentro de um hwmon com dado nome."""
-    for hwmon in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
-        name_file = os.path.join(hwmon, "name")
-        try:
-            with open(name_file) as f:
-                hwmon_name = f.read().strip()
-            if hwmon_name == name:
-                for c in candidates:
-                    path = os.path.join(hwmon, c)
-                    if os.path.exists(path):
-                        return path
-        except OSError:
-            pass
+def find_gpu() -> tuple[str, str | None] | None:
+    """(diretório PCI, driver) da GPU NVIDIA ou AMD; None se não houver."""
+    devices = sorted(glob.glob(os.path.join(PCI_PATH, "*")))
+    for vendor in GPU_VENDORS:
+        for dev in devices:
+            if read_str(os.path.join(dev, "vendor")) != vendor:
+                continue
+            if not (read_str(os.path.join(dev, "class")) or "").startswith("0x03"):
+                continue
+            try:
+                driver = os.path.basename(os.readlink(os.path.join(dev, "driver")))
+            except OSError:
+                driver = None
+            return dev, driver
     return None
+
+
+def read_hwmon(dev, driver, candidates) -> int | None:
+    """Lê o primeiro arquivo válido do hwmon do driver, dentro do dispositivo PCI."""
+    for hwmon in sorted(glob.glob(os.path.join(dev, "hwmon", "hwmon*"))):
+        if read_str(os.path.join(hwmon, "name")) != driver:
+            continue
+        for c in candidates:
+            val = read_int(os.path.join(hwmon, c))
+            if val is not None:
+                return val
+    return None
+
+
+def idle_hold(dev, driver, temp, watts) -> float:
+    """
+    Segundos para reusar a última leitura. No nouveau, cada leitura reinicia o
+    autosuspend: com a placa fria e ociosa, espaça as leituras para ela dormir.
+    """
+    if driver != "nouveau" or temp >= GPU_IDLE_TEMP or (watts or 0.0) >= GPU_IDLE_WATTS:
+        return 0.0
+    if read_str(os.path.join(dev, "power", "control")) != "auto":
+        return 0.0
+    delay = read_int(os.path.join(dev, "power", "autosuspend_delay_ms"))
+    if delay is None or not 0 <= delay <= 10000:
+        return 0.0
+    return delay / 1000.0 + 2.0
 
 
 def find_rapl_path():
@@ -104,6 +144,14 @@ def remove_pid():
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
+
+def read_str(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
 
 def read_int(path):
     try:
@@ -178,23 +226,17 @@ class FanController:
         self.rapl_path      = find_rapl_path()
         self.nvidia_smi     = find_nvidia_smi()
 
-        # GPU via hwmon (amdgpu) ou nvidia-smi — mutuamente exclusivos
-        if self.nvidia_smi:
-            self.gpu_temp_path  = None
-            self.gpu_power_path = None
-        else:
-            self.gpu_temp_path  = find_hwmon_path("amdgpu", "temp2_input", "temp1_input")
-            self.gpu_power_path = find_hwmon_path("amdgpu", "power1_average", "power1_input")
+        # GPU: o driver é verificado a cada ciclo (pode trocar em execução)
+        self._gpu = False  # False = ainda não verificado
+        self._gpu_missing = False
+        self._reset_gpu_state()
 
         # Limite real do contador RAPL para rollover correto
         self._rapl_max_energy = self._read_rapl_max_energy()
 
-        gpu_source = f"nvidia-smi ({self.nvidia_smi})" if self.nvidia_smi else (self.gpu_temp_path or "— não encontrado")
         log.info("Sensores detectados:")
         log.info(f"  CPU temp  : {self.cpu_temp_path or '— não encontrado'}")
-        log.info(f"  GPU       : {gpu_source}")
         log.info(f"  CPU RAPL  : {self.rapl_path or '— não encontrado'}")
-        log.info(f"  GPU power : {'via nvidia-smi' if self.nvidia_smi else (self.gpu_power_path or '— não encontrado')}")
 
         self._force_reload = False
         signal.signal(signal.SIGTERM, self._shutdown)
@@ -218,18 +260,11 @@ class FanController:
         val = read_int(self.cpu_temp_path) if self.cpu_temp_path else None
         return val / 1000.0 if val is not None else None
 
-    def gpu_temp(self) -> float | None:
-        """Temperatura GPU via hwmon (somente AMD)."""
-        val = read_int(self.gpu_temp_path) if self.gpu_temp_path else None
-        return val / 1000.0 if val is not None else None
-
-    def gpu_watts(self) -> float | None:
-        """Potência GPU via hwmon (somente AMD)."""
-        val = read_int(self.gpu_power_path) if self.gpu_power_path else None
-        return val / 1e6 if val is not None else None  # µW → W
-
     def _query_nvidia(self) -> tuple[float | None, float | None]:
         """Retorna (temp_C, watts) da GPU NVIDIA via nvidia-smi em uma única chamada."""
+        self.nvidia_smi = self.nvidia_smi or find_nvidia_smi()
+        if not self.nvidia_smi:
+            return None, None
         try:
             out = subprocess.check_output(
                 [self.nvidia_smi,
@@ -245,11 +280,83 @@ class FanController:
         except Exception:
             return None, None
 
+    def _reset_gpu_state(self):
+        self._gpu_failures = 0
+        self._gpu_retry_at = 0.0
+        self._gpu_cache: tuple[float, float | None, float] | None = None
+        self._gpu_log = 0  # 0 = nada, 1 = avisou a falha, 2 = avisou a volta
+
+    def _query_gpu(self, dev, driver) -> tuple[float | None, float | None]:
+        temp = watts = None
+        if driver == "nvidia":
+            temp, watts = self._query_nvidia()
+        elif driver in HWMON_SENSORS:
+            temp_files, power_files = HWMON_SENSORS[driver]
+            raw_t = read_hwmon(dev, driver, temp_files)
+            raw_w = read_hwmon(dev, driver, power_files)
+            temp = raw_t / 1000.0 if raw_t is not None else None
+            watts = raw_w / 1e6 if raw_w is not None else None  # µW → W
+        if temp is not None and not 0 < temp <= 150:
+            temp = None
+        if watts is not None and not 0 <= watts <= 1000:
+            watts = None
+        return temp, watts
+
     def _gpu_readings(self) -> tuple[float | None, float | None]:
-        """Retorna (temp_C, watts) da GPU — NVIDIA ou AMD conforme hardware detectado."""
-        if self.nvidia_smi:
-            return self._query_nvidia()
-        return self.gpu_temp(), self.gpu_watts()
+        """
+        Retorna (temp_C, watts) da GPU conforme o driver ligado a ela agora.
+        _gpu_missing indica GPU ligada sem temperatura: usar a reserva.
+        """
+        self._gpu_missing = False
+        gpu = find_gpu()
+        if gpu != self._gpu:
+            self._gpu = gpu
+            self._reset_gpu_state()
+            desc = f"{os.path.basename(gpu[0])} (driver {gpu[1] or 'nenhum'})" if gpu else "— não encontrada"
+            log.info(f"  GPU       : {desc}")
+        if gpu is None:
+            return None, None
+        dev, driver = gpu
+
+        # Placa dormindo não aquece. O nvidia-smi é consultado como sempre foi.
+        if driver in HWMON_SENSORS:
+            status = read_str(os.path.join(dev, "power", "runtime_status"))
+            if status in ("suspending", "suspended"):
+                self._gpu_cache = None
+                self._gpu_failures = 0
+                self._gpu_retry_at = 0.0
+                return None, None
+
+        now = time.monotonic()
+        if self._gpu_cache and now < self._gpu_cache[2]:
+            return self._gpu_cache[0], self._gpu_cache[1]
+
+        temp = watts = None
+        if now >= self._gpu_retry_at:
+            temp, watts = self._query_gpu(dev, driver)
+            if temp is None:
+                self._gpu_failures = min(self._gpu_failures + 1, 6)
+                self._gpu_retry_at = now + min(2.0 ** self._gpu_failures, GPU_BACKOFF_MAX)
+
+        if temp is None:
+            self._gpu_cache = None
+            self._gpu_missing = True
+            if self._gpu_log == 0:
+                log.warning(
+                    f"Sem temperatura da GPU (driver {driver or 'nenhum'}) — "
+                    f"ventoinha da GPU no mínimo da curva em {GPU_FALLBACK_TEMP:.0f}°C"
+                )
+                self._gpu_log = 1
+            return None, watts
+
+        if self._gpu_log == 1:
+            log.info("Temperatura da GPU disponível novamente.")
+            self._gpu_log = 2
+        self._gpu_failures = 0
+        self._gpu_retry_at = 0.0
+        hold = idle_hold(dev, driver, temp, watts)
+        self._gpu_cache = (temp, watts, now + hold) if hold else None
+        return temp, watts
 
     def cpu_watts(self) -> float | None:
         if not self.rapl_path:
@@ -357,7 +464,7 @@ class FanController:
                 time.sleep(poll)
                 continue
 
-            # Leituras — GPU em chamada única (evita dois subprocessos se for nvidia)
+            # Leituras — GPU em chamada única (evita dois subprocessos se for nvidia-smi)
             ct = self.cpu_temp()
             gt, gw = self._gpu_readings()
             cw = self.cpu_watts()
@@ -370,6 +477,8 @@ class FanController:
                 des_cpu = max(des_cpu, interpolate(cpu_temp_curve, ct))
             if gt is not None:
                 des_gpu = max(des_gpu, interpolate(gpu_temp_curve, gt))
+            elif self._gpu_missing:
+                des_gpu = max(des_gpu, interpolate(gpu_temp_curve, GPU_FALLBACK_TEMP))
 
             if total_w > 0:
                 pf = interpolate(power_curve, total_w)
